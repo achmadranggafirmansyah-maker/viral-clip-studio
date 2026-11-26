@@ -1441,18 +1441,15 @@ async function extractTimelineKeyframes(file, duration, desiredFrameCount = 24) 
   return keyframes;
 }
 
-// Reusable offscreen canvas for fast GPU-friendly background blur (prevents 30fps frame drops on mobile)
-let sharedBlurCanvas = null;
-function getOffscreenBlurCanvas(w, h) {
+// Creates or resizes an isolated offscreen canvas for fast background blur without cross-tainting
+function prepareIsolatedBlurCanvas(w, h, targetCanvas = null) {
   if (typeof document === 'undefined') return null;
-  if (!sharedBlurCanvas) {
-    sharedBlurCanvas = document.createElement('canvas');
+  const c = targetCanvas || document.createElement('canvas');
+  if (c.width !== w || c.height !== h) {
+    c.width = w;
+    c.height = h;
   }
-  if (sharedBlurCanvas.width !== w || sharedBlurCanvas.height !== h) {
-    sharedBlurCanvas.width = w;
-    sharedBlurCanvas.height = h;
-  }
-  return sharedBlurCanvas;
+  return c;
 }
 
 /**
@@ -1732,7 +1729,7 @@ function drawAtmosphericCinematicFrame(
   transform = DEFAULT_EDIT_TRANSFORM,
   options = {}
 ) {
-  const { showOverlayGuide = false } = options;
+  const { showOverlayGuide = false, blurCanvas: customBlurCanvas = null } = options;
 
   const vw =
     mediaSource?.videoWidth ||
@@ -1764,7 +1761,7 @@ function drawAtmosphericCinematicFrame(
   if (mediaSource) {
     const bw = 180;
     const bh = Math.max(320, Math.round((bw * H) / W));
-    const blurCanvas = getOffscreenBlurCanvas(bw, bh);
+    const blurCanvas = prepareIsolatedBlurCanvas(bw, bh, customBlurCanvas);
     if (blurCanvas) {
       const bCtx = blurCanvas.getContext('2d');
       const coverScale = Math.max(bw / vw, bh / vh) * 1.24;
@@ -1904,8 +1901,19 @@ async function renderAtmosphericCinematicClip({
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  drawAtmosphericCinematicFrame(ctx, video, W, H, transform, { showOverlayGuide: false });
-  const thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+  // Dedicated untainted blur buffer strictly scoped to this video export
+  const renderBlurCanvas = document.createElement('canvas');
+
+  drawAtmosphericCinematicFrame(ctx, video, W, H, transform, {
+    showOverlayGuide: false,
+    blurCanvas: renderBlurCanvas
+  });
+  let thumbnailDataUrl = '';
+  try {
+    thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+  } catch {
+    thumbnailDataUrl = '';
+  }
 
   const TARGET_FPS = 30;
   const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
@@ -2024,7 +2032,10 @@ async function renderAtmosphericCinematicClip({
     const renderSteadyFrame = () => {
       if (finished) return;
       if (video.readyState >= 2) {
-        drawAtmosphericCinematicFrame(ctx, video, W, H, transform, { showOverlayGuide: false });
+        drawAtmosphericCinematicFrame(ctx, video, W, H, transform, {
+          showOverlayGuide: false,
+          blurCanvas: renderBlurCanvas
+        });
         if (canvasVideoTrack && typeof canvasVideoTrack.requestFrame === 'function') {
           try {
             canvasVideoTrack.requestFrame();
@@ -2396,6 +2407,7 @@ function PrecisionTickSlider({ label, value, min, max, step = 1, unit = '%', onC
  */
 function LiveStylePreviewEditor({ youtubeMeta, transform, onChangeTransform }) {
   const previewCanvasRef = useRef(null);
+  const previewBlurCanvasRef = useRef(null);
   const ytThumbImgRef = useRef(null);
   const [ytThumbReady, setYtThumbReady] = useState(false);
 
@@ -2443,10 +2455,14 @@ function LiveStylePreviewEditor({ youtubeMeta, transform, onChangeTransform }) {
   useEffect(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
+    if (!previewBlurCanvasRef.current) {
+      previewBlurCanvasRef.current = document.createElement('canvas');
+    }
     const ctx = canvas.getContext('2d');
     const sourceImg = ytThumbReady ? ytThumbImgRef.current : null;
     drawAtmosphericCinematicFrame(ctx, sourceImg, canvas.width, canvas.height, transform, {
-      showOverlayGuide: Boolean(sourceImg)
+      showOverlayGuide: Boolean(sourceImg),
+      blurCanvas: previewBlurCanvasRef.current
     });
   }, [ytThumbReady, transform]);
 
